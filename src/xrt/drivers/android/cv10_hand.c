@@ -146,6 +146,8 @@ struct cv10_hand
 	struct xrt_vec3 pad_previous;
 	int64_t pad_ns;
 	struct xrt_vec2 pad_xy;
+	float pad_tx;
+	float pad_ty;
 };
 
 static bool
@@ -178,6 +180,8 @@ hand_reset_gesture_state(struct cv10_hand *d)
 	d->gesture_action = CV10_GESTURE_NONE;
 	d->pad_active = false;
 	d->pad_xy = (struct xrt_vec2){0.0f, 0.0f};
+	d->pad_tx = 0.0f;
+	d->pad_ty = 0.0f;
 	d->pad_ns = 0;
 }
 
@@ -285,7 +289,6 @@ hand_worker(void *ptr)
 			                          XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
 
 			const bool pinched = v[7] > 0.5f;
-			float pad_log_x = 0.0f, pad_log_y = 0.0f, pad_log_tx = 0.0f, pad_log_ty = 0.0f;
 			os_thread_helper_lock(&d->worker);
 			if (pose_ns > previous) {
 				// Estimate and smooth linear/angular velocity so m_relation_history
@@ -422,8 +425,8 @@ hand_worker(void *ptr)
 							float ty = vy / CV10_HAND_PAD_FULL_SPEED;
 							tx = tx < -1.0f ? -1.0f : tx > 1.0f ? 1.0f : tx;
 							ty = ty < -1.0f ? -1.0f : ty > 1.0f ? 1.0f : ty;
-							pad_log_tx = tx;
-							pad_log_ty = ty;
+							d->pad_tx = tx;
+							d->pad_ty = ty;
 							d->pad_xy.x += 0.5f * (tx - d->pad_xy.x);
 							d->pad_xy.y += 0.5f * (ty - d->pad_xy.y);
 						}
@@ -436,13 +439,19 @@ hand_worker(void *ptr)
 				} else {
 					d->pad_active = false;
 					d->pad_xy = (struct xrt_vec2){0.0f, 0.0f};
+					d->pad_tx = 0.0f;
+					d->pad_ty = 0.0f;
 					d->pad_ns = 0;
 				}
-				pad_log_x = d->pad_xy.x;
-				pad_log_y = d->pad_xy.y;
 				previous = pose_ns;
 				samples++;
 			}
+			// Snapshot the pad state inside the lock; the periodic log below runs
+			// after unlocking and must not print zeros from a duplicate-sample
+			// iteration.
+			const struct xrt_vec2 pad_log = d->pad_xy;
+			const float pad_log_tx = d->pad_tx;
+			const float pad_log_ty = d->pad_ty;
 			os_thread_helper_unlock(&d->worker);
 
 			const int64_t now = os_monotonic_get_ns();
@@ -450,7 +459,7 @@ hand_worker(void *ptr)
 				__android_log_print(ANDROID_LOG_INFO, "CV10HandNative",
 				                    "pinch drag pad=(%.2f, %.2f) target=(%.2f, %.2f) "
 				                    "wrist_local=(%.3f, %.3f, %.3f)",
-				                    (double)pad_log_x, (double)pad_log_y, (double)pad_log_tx,
+				                    (double)pad_log.x, (double)pad_log.y, (double)pad_log_tx,
 				                    (double)pad_log_ty, (double)v[0], (double)v[1], (double)v[2]);
 				last_pad_log = now;
 			}
@@ -465,7 +474,7 @@ hand_worker(void *ptr)
 				                    samples, relation.pose.position.x, relation.pose.position.y,
 				                    relation.pose.position.z, forward.x, forward.y, forward.z,
 				                    pinched ? 1 : 0, v[8], (int)(v[9] + 0.5f), (int)(v[10] + 0.5f),
-				                    (double)pad_log_x, (double)pad_log_y);
+				                    (double)pad_log.x, (double)pad_log.y);
 				last_log = now;
 			}
 		} else if (previous != 0) {
