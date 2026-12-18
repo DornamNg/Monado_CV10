@@ -20,6 +20,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <android/log.h>
@@ -74,6 +75,35 @@ enum cv10_hand_gesture
 	CV10_GESTURE_VICTORY = 6,
 	CV10_GESTURE_ILOVE = 7,
 };
+
+//! Shortcut actions configurable per gesture from the kit activity (Cv10HandGestureConfig).
+enum cv10_hand_action
+{
+	CV10_ACTION_NONE = 0,
+	CV10_ACTION_BACK = 1,
+	CV10_ACTION_HOME = 2,
+	CV10_ACTION_MENU = 3,
+	CV10_ACTION_VOLUME_UP = 4,
+	CV10_ACTION_VOLUME_DOWN = 5,
+	CV10_ACTION_SELECT = 6,
+	CV10_ACTION_MEDIA_PLAY_PAUSE = 7,
+	CV10_ACTION_MAX = CV10_ACTION_MEDIA_PLAY_PAUSE,
+};
+
+//! Indexed by gesture id 1..7 (0 unused); must match Cv10HandGestureConfig.DEFAULT_ACTIONS.
+static const int hand_default_gesture_actions[8] = {
+    CV10_ACTION_NONE,
+    CV10_ACTION_SELECT,      // Closed_Fist
+    CV10_ACTION_MENU,        // Open_Palm
+    CV10_ACTION_BACK,        // Pointing_Up
+    CV10_ACTION_VOLUME_DOWN, // Thumb_Down
+    CV10_ACTION_VOLUME_UP,   // Thumb_Up
+    CV10_ACTION_BACK,        // Victory
+    CV10_ACTION_HOME,        // ILoveYou
+};
+
+//! How often the worker re-reads the gesture map from Java (live edits from the kit activity).
+#define CV10_HAND_CONFIG_POLL_NS 500000000LL
 
 //! Input slots matching the physical CF20 layout in cv10_controller.c.
 enum cv10_hand_input
@@ -130,7 +160,7 @@ struct cv10_hand
 	struct xrt_quat previous_orientation;
 	int64_t velocity_ns;
 	bool velocity_valid;
-	// WP4 gesture shortcuts.
+	// WP4 gesture shortcuts: gesture_action_map[gesture] = action code (0 disables).
 	int gesture;
 	int gesture_candidate;
 	int64_t gesture_candidate_ns;
@@ -138,6 +168,7 @@ struct cv10_hand
 	int gesture_latched;
 	int64_t gesture_latched_seen_ns;
 	int gesture_action;
+	int gesture_action_map[8];
 	int64_t gesture_action_ns;
 	int64_t gesture_action_mono_ns;
 	int64_t gesture_last_fire_ns;
@@ -150,22 +181,35 @@ struct cv10_hand
 	float pad_ty;
 };
 
-static bool
-hand_gesture_is_action(int gesture)
+static int
+hand_gesture_action(const struct cv10_hand *d, int gesture)
 {
-	// Closed_Fist and Open_Palm are deliberately not actionable: a relaxed
-	// hand in the WP4 field test was classified as both, firing Back and Home
-	// within seconds of putting the headset on. Pointing is also left out
-	// because an extended index finger is the normal pointing pose.
-	switch (gesture) {
-	case CV10_GESTURE_VICTORY:
-	case CV10_GESTURE_THUMB_UP:
-	case CV10_GESTURE_THUMB_DOWN:
-	case CV10_GESTURE_ILOVE:
-		return true;
-	default:
-		return false;
+	if (gesture < CV10_GESTURE_FIST || gesture > CV10_GESTURE_ILOVE) return CV10_ACTION_NONE;
+	return d->gesture_action_map[gesture];
+}
+
+//! Parses the comma-separated action codes for gesture ids 1..7 sent by Cv10HandActions.
+static bool
+hand_parse_gesture_config(const char *text, int out[8])
+{
+	if (text == NULL || text[0] == '\0') return false;
+	int parsed[8] = {0};
+	const char *cursor = text;
+	for (int i = 0; i < 7; i++) {
+		char *end = NULL;
+		long value = strtol(cursor, &end, 10);
+		if (end == cursor) return false;
+		if (value < CV10_ACTION_NONE || value > CV10_ACTION_MAX) value = CV10_ACTION_NONE;
+		parsed[i + 1] = (int)value;
+		if (i < 6) {
+			if (*end != ',') return false;
+			cursor = end + 1;
+		} else if (*end != '\0') {
+			return false;
+		}
 	}
+	memcpy(out, parsed, sizeof(parsed));
+	return true;
 }
 
 static void
@@ -177,7 +221,7 @@ hand_reset_gesture_state(struct cv10_hand *d)
 	d->gesture_candidate_last_ns = 0;
 	d->gesture_latched = CV10_GESTURE_NONE;
 	d->gesture_latched_seen_ns = 0;
-	d->gesture_action = CV10_GESTURE_NONE;
+	d->gesture_action = CV10_ACTION_NONE;
 	d->pad_active = false;
 	d->pad_xy = (struct xrt_vec2){0.0f, 0.0f};
 	d->pad_tx = 0.0f;
@@ -234,21 +278,58 @@ hand_worker(void *ptr)
 	    cv10_load_java_class(env, context, "org.freedesktop.monado.openxr_runtime.Cv10HandActions");
 	jmethodID adjust_volume = NULL;
 	jmethodID go_home = NULL;
+	jmethodID media_play_pause = NULL;
+	jmethodID gesture_config = NULL;
 	if (!hand_jni_error(env) && actions_cls) {
 		adjust_volume = (*env)->GetStaticMethodID(env, actions_cls, "adjustVolume", "(I)V");
 		go_home = (*env)->GetStaticMethodID(env, actions_cls, "goHome", "()Z");
+		media_play_pause = (*env)->GetStaticMethodID(env, actions_cls, "mediaPlayPause", "()V");
+		gesture_config = (*env)->GetStaticMethodID(env, actions_cls, "gestureConfig", "()Ljava/lang/String;");
 		if (hand_jni_error(env)) {
 			adjust_volume = NULL;
 			go_home = NULL;
+			media_play_pause = NULL;
+			gesture_config = NULL;
 		}
 	}
 	jfloatArray buffer = (*env)->NewFloatArray(env, 16);
 	jlongArray pose_time = (*env)->NewLongArray(env, 1);
 	if (!buffer || !pose_time) goto done;
 
-	int64_t previous = 0, last_log = 0, last_pad_log = 0;
+	int64_t previous = 0, last_log = 0, last_pad_log = 0, last_config_check = 0;
+	char last_config[64] = "";
 	unsigned long long samples = 0;
 	while (os_thread_helper_is_running(&d->worker)) {
+		// Re-read the gesture-to-action map so edits made in the kit activity
+		// take effect without restarting the runtime.
+		const int64_t mono_now = os_monotonic_get_ns();
+		if (gesture_config && mono_now - last_config_check >= CV10_HAND_CONFIG_POLL_NS) {
+			last_config_check = mono_now;
+			jstring config = (jstring)(*env)->CallStaticObjectMethod(env, actions_cls, gesture_config);
+			if (hand_jni_error(env)) {
+				gesture_config = NULL;
+			} else if (config != NULL) {
+				const char *text = (*env)->GetStringUTFChars(env, config, NULL);
+				if (text != NULL && strncmp(last_config, text, sizeof(last_config) - 1) != 0) {
+					int parsed[8];
+					if (hand_parse_gesture_config(text, parsed)) {
+						os_thread_helper_lock(&d->worker);
+						memcpy(d->gesture_action_map, parsed, sizeof(parsed));
+						os_thread_helper_unlock(&d->worker);
+						snprintf(last_config, sizeof(last_config), "%s", text);
+						__android_log_print(ANDROID_LOG_INFO, "CV10HandNative",
+						                    "gesture config: fist=%d palm=%d point=%d thumb_down=%d "
+						                    "thumb_up=%d victory=%d ilove=%d",
+						                    parsed[CV10_GESTURE_FIST], parsed[CV10_GESTURE_PALM],
+						                    parsed[CV10_GESTURE_POINT], parsed[CV10_GESTURE_THUMB_DOWN],
+						                    parsed[CV10_GESTURE_THUMB_UP], parsed[CV10_GESTURE_VICTORY],
+						                    parsed[CV10_GESTURE_ILOVE]);
+					}
+				}
+				if (text != NULL) (*env)->ReleaseStringUTFChars(env, config, text);
+				(*env)->DeleteLocalRef(env, config);
+			}
+		}
 		jlong timestamp = (*env)->CallStaticLongMethod(env, cls, read, buffer, pose_time);
 		if (hand_jni_error(env)) break;
 		if (timestamp > 0) {
@@ -329,16 +410,15 @@ hand_worker(void *ptr)
 				d->pinched = pinched;
 
 				// WP4 Tier 2: a stable gesture held still without pinching for
-				// 0.45 s fires one shortcut action. Open_Palm and Closed_Fist
-				// are deliberately not mapped: in the WP4 field test the relaxed
-				// hand was classified as both and fired Home and Back within
-				// seconds. The raw classifier must agree at the firing sample so
-				// a stale stabilizer latch cannot trigger an action. Brief
-				// classifier dropouts (<= 200 ms) keep the hold alive; after
-				// firing, the same gesture must be absent for 300 ms before it
-				// can fire again, and a 0.6 s cooldown separates gestures.
+				// 0.45 s fires the action configured for it (hand_gesture_action;
+				// 0 = gesture disabled). The raw classifier must agree at the
+				// firing sample so a stale stabilizer latch cannot trigger an
+				// action. Brief classifier dropouts (<= 200 ms) keep the hold
+				// alive; after firing, the same gesture must be absent for 300 ms
+				// before it can fire again, and a 0.6 s cooldown separates gestures.
 				const int gesture = (int)(v[9] + 0.5f);
 				const int raw_gesture = (int)(v[10] + 0.5f);
+				const int action = hand_gesture_action(d, gesture);
 				d->gesture = gesture;
 				if (d->gesture_latched != CV10_GESTURE_NONE) {
 					if (gesture == d->gesture_latched) {
@@ -351,7 +431,7 @@ hand_worker(void *ptr)
 						d->gesture_latched = CV10_GESTURE_NONE;
 					}
 				}
-				const bool gesture_actionable = hand_gesture_is_action(gesture) && !pinched &&
+				const bool gesture_actionable = action != CV10_ACTION_NONE && !pinched &&
 				                                gesture != d->gesture_latched;
 				if (gesture_actionable) {
 					if (gesture != d->gesture_candidate) {
@@ -370,7 +450,7 @@ hand_worker(void *ptr)
 					           (d->gesture_last_fire_ns == 0 ||
 					            pose_ns - d->gesture_last_fire_ns >= CV10_HAND_GESTURE_COOLDOWN_NS)) {
 						const double held_ms = (double)(pose_ns - d->gesture_candidate_ns) * 1e-6;
-						d->gesture_action = gesture;
+						d->gesture_action = action;
 						d->gesture_action_ns = pose_ns;
 						d->gesture_action_mono_ns = os_monotonic_get_ns();
 						d->gesture_last_fire_ns = pose_ns;
@@ -380,21 +460,44 @@ hand_worker(void *ptr)
 						d->gesture_candidate_ns = 0;
 						d->gesture_candidate_last_ns = 0;
 						__android_log_print(ANDROID_LOG_INFO, "CV10HandNative",
-						                    "gesture action=%d held=%.0fms speed=%.2f",
-						                    gesture, held_ms, (double)speed);
-						// Nothing in the OpenXR stack reacts to the Huawei volume or
-						// home inputs, so drive the phone directly for those gestures.
-						if (gesture == CV10_GESTURE_THUMB_UP && adjust_volume) {
-							(*env)->CallStaticVoidMethod(env, actions_cls, adjust_volume, 1);
-							hand_jni_error(env);
-						} else if (gesture == CV10_GESTURE_THUMB_DOWN && adjust_volume) {
-							(*env)->CallStaticVoidMethod(env, actions_cls, adjust_volume, -1);
-							hand_jni_error(env);
-						} else if (gesture == CV10_GESTURE_ILOVE && go_home) {
-							jboolean home_ok = (*env)->CallStaticBooleanMethod(env, actions_cls, go_home);
-							if (hand_jni_error(env)) home_ok = JNI_FALSE;
-							__android_log_print(ANDROID_LOG_INFO, "CV10HandNative",
-							                    "gesture home requested ok=%d", home_ok ? 1 : 0);
+						                    "gesture=%d action=%d held=%.0fms speed=%.2f", gesture,
+						                    action, held_ms, (double)speed);
+						// Nothing in the OpenXR stack reacts to the Huawei volume,
+						// home or media inputs, so drive the phone directly for those
+						// actions; Back/Menu/Select go through the CF20 inputs below.
+						switch (action) {
+						case CV10_ACTION_HOME:
+							if (go_home) {
+								jboolean home_ok =
+								    (*env)->CallStaticBooleanMethod(env, actions_cls, go_home);
+								if (hand_jni_error(env)) home_ok = JNI_FALSE;
+								__android_log_print(ANDROID_LOG_INFO, "CV10HandNative",
+								                    "gesture home requested ok=%d", home_ok ? 1 : 0);
+							}
+							break;
+						case CV10_ACTION_VOLUME_UP:
+							if (adjust_volume) {
+								(*env)->CallStaticVoidMethod(env, actions_cls, adjust_volume, 1);
+								hand_jni_error(env);
+							}
+							break;
+						case CV10_ACTION_VOLUME_DOWN:
+							if (adjust_volume) {
+								(*env)->CallStaticVoidMethod(env, actions_cls, adjust_volume, -1);
+								hand_jni_error(env);
+							}
+							break;
+						case CV10_ACTION_MEDIA_PLAY_PAUSE:
+							if (media_play_pause) {
+								(*env)->CallStaticVoidMethod(env, actions_cls, media_play_pause);
+								if (!hand_jni_error(env)) {
+									__android_log_print(ANDROID_LOG_INFO, "CV10HandNative",
+									                    "gesture media play/pause requested");
+								}
+							}
+							break;
+						default:
+							break;
 						}
 					}
 				} else if (gesture == CV10_GESTURE_NONE && d->gesture_candidate != CV10_GESTURE_NONE &&
@@ -602,20 +705,25 @@ hand_update_inputs(struct xrt_device *xdev)
 	// Gaze + pinch does not use a CF20 controller mesh: keep the model pose
 	// inactive so the runtime render-model extension does not advertise one.
 	xdev->inputs[HAND_MODEL].active = false;
-	// Pinch drives both simple select and the Huawei trigger (click + value).
-	xdev->inputs[HAND_SELECT].timestamp = pinch_ns;
-	xdev->inputs[HAND_SELECT].value.boolean = pinched;
-	xdev->inputs[HAND_TRIGGER].timestamp = pinch_ns;
-	xdev->inputs[HAND_TRIGGER].value.boolean = pinched;
-	xdev->inputs[HAND_TRIGGER_VALUE].timestamp = pinch_ns;
-	xdev->inputs[HAND_TRIGGER_VALUE].value.vec1.x = pinched ? 1.0f : 0.0f;
-
-	// WP4 Tier 2 gesture shortcuts: one 180 ms pulse per held gesture.
-	const bool pulse = fresh && d->gesture_action != CV10_GESTURE_NONE &&
+	// WP4 Tier 2 gesture shortcuts: one 180 ms pulse per held gesture, mapped
+	// to the configured action code (0 = disabled).
+	const bool pulse = fresh && d->gesture_action != CV10_ACTION_NONE &&
 	                   now - d->gesture_action_mono_ns < CV10_HAND_GESTURE_PULSE_NS;
-	if (d->gesture_action != CV10_GESTURE_NONE && !pulse) {
-		d->gesture_action = CV10_GESTURE_NONE;
+	if (d->gesture_action != CV10_ACTION_NONE && !pulse) {
+		d->gesture_action = CV10_ACTION_NONE;
 	}
+	// Pinch drives simple select and the Huawei trigger; a Select gesture pulses
+	// the same inputs for 180 ms without touching the pinch/trackpad state.
+	const bool select_pulse = pulse && d->gesture_action == CV10_ACTION_SELECT;
+	const bool select_active = pinched || select_pulse;
+	const int64_t select_ns = select_pulse ? d->gesture_action_ns : pinch_ns;
+	xdev->inputs[HAND_SELECT].timestamp = select_ns;
+	xdev->inputs[HAND_SELECT].value.boolean = select_active;
+	xdev->inputs[HAND_TRIGGER].timestamp = select_ns;
+	xdev->inputs[HAND_TRIGGER].value.boolean = select_active;
+	xdev->inputs[HAND_TRIGGER_VALUE].timestamp = select_ns;
+	xdev->inputs[HAND_TRIGGER_VALUE].value.vec1.x = select_active ? 1.0f : 0.0f;
+
 	if (fresh) {
 		cv10_set_button(&xdev->inputs[HAND_BACK], false, d->pose_ns);
 		cv10_set_button(&xdev->inputs[HAND_HOME], false, d->pose_ns);
@@ -625,25 +733,29 @@ hand_update_inputs(struct xrt_device *xdev)
 		if (pulse) {
 			const int64_t ts = d->gesture_action_ns;
 			switch (d->gesture_action) {
-			case CV10_GESTURE_VICTORY:
+			case CV10_ACTION_BACK:
 				// Huawei profile Back; simple_controller only has menu, which
 				// most apps (and the launcher) also use for Back.
 				cv10_set_button(&xdev->inputs[HAND_BACK], true, ts);
 				cv10_set_button(&xdev->inputs[HAND_MENU], true, ts);
 				break;
-			case CV10_GESTURE_FIST:
-			case CV10_GESTURE_PALM:
-			case CV10_GESTURE_POINT:
-				// Not mapped: relaxed and pointing hands match these constantly.
-				break;
-			case CV10_GESTURE_ILOVE:
+			case CV10_ACTION_HOME:
 				cv10_set_button(&xdev->inputs[HAND_HOME], true, ts);
 				break;
-			case CV10_GESTURE_THUMB_UP:
+			case CV10_ACTION_MENU:
+				cv10_set_button(&xdev->inputs[HAND_MENU], true, ts);
+				break;
+			case CV10_ACTION_VOLUME_UP:
 				cv10_set_button(&xdev->inputs[HAND_VOLUME_UP], true, ts);
 				break;
-			case CV10_GESTURE_THUMB_DOWN:
+			case CV10_ACTION_VOLUME_DOWN:
 				cv10_set_button(&xdev->inputs[HAND_VOLUME_DOWN], true, ts);
+				break;
+			case CV10_ACTION_SELECT:
+				// Handled above through select_active.
+				break;
+			case CV10_ACTION_MEDIA_PLAY_PAUSE:
+				// Phone-side media key only; no CF20 input.
 				break;
 			default:
 				break;
@@ -686,6 +798,7 @@ cv10_hand_device_create(struct xrt_device *head)
 	struct cv10_hand *d = U_DEVICE_ALLOCATE(struct cv10_hand, 0, HAND_INPUT_COUNT, 0);
 	if (d == NULL) return NULL;
 	d->head = head;
+	memcpy(d->gesture_action_map, hand_default_gesture_actions, sizeof(d->gesture_action_map));
 	struct xrt_device *xdev = &d->base;
 	xdev->name = XRT_DEVICE_HUAWEI_CONTROLLER;
 	xdev->device_type = XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER;
