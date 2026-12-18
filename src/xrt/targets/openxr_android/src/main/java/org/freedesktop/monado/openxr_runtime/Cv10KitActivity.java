@@ -52,9 +52,10 @@ public final class Cv10KitActivity extends Activity {
     private UsbManager usb;
     private TextView inventory, hidStatus, cameraStatus, slamStatus;
     private TextView trackingStatus;
+    private TextView handStatus;
     private String permissionAction;
     private UsbDevice waitingForUsb;
-    private enum HidAction { SAMPLE, CALIBRATION, HEAD_SLAM, OPENXR, OPENXR_KIT }
+    private enum HidAction { SAMPLE, CALIBRATION, HEAD_SLAM, OPENXR, OPENXR_KIT, HAND }
     private HidAction requestedHid;
     private Thread hidWorker;
     private Cv10KitCamera camera;
@@ -69,6 +70,7 @@ public final class Cv10KitActivity extends Activity {
         @Override
         public void run() {
             trackingStatus.setText(Cv10KitTrackingService.status());
+            if (handStatus != null) handStatus.setText(Cv10HandTrackingService.status());
             main.postDelayed(this, 500);
         }
     };
@@ -135,6 +137,12 @@ public final class Cv10KitActivity extends Activity {
                     () -> stopService(new Intent(this, Cv10KitTrackingService.class)));
             trackingStatus = addOutput(content);
         }
+        if (Cv10HandTrackingService.available(this)) {
+            addButton(content, "Start bare-hand tracking · 启用裸手追踪", () -> requestHid(HidAction.HAND));
+            addButton(content, "Stop bare-hand tracking · 停止裸手追踪",
+                    () -> stopService(new Intent(this, Cv10HandTrackingService.class)));
+            handStatus = addOutput(content);
+        }
         if (Cv10KitSlam.available(this)) slamStatus.setText("Huawei SLAM module available · 原厂 SLAM 模块已就绪");
         refresh();
     }
@@ -195,7 +203,15 @@ public final class Cv10KitActivity extends Activity {
 
     private void requestHid(HidAction operation) {
         if (hidWorker != null || waitingForUsb != null) return;
-        if (Cv10KitTrackingService.busy()) {
+        if (operation == HidAction.HAND && Cv10HandTrackingService.busy()) {
+            hidStatus.setText("Bare-hand tracking is already running.");
+            return;
+        }
+        if (operation == HidAction.HAND && Cv10KitTrackingService.busy()) {
+            hidStatus.setText("Stop the 6DoF locator tracking before starting bare-hand tracking.");
+            return;
+        }
+        if (Cv10KitTrackingService.busy() && operation != HidAction.HAND) {
             hidStatus.setText("OpenXR locator tracking is using the HID interface.");
             return;
         }
@@ -221,7 +237,7 @@ public final class Cv10KitActivity extends Activity {
             hasVideo |= kit.getInterface(i).getInterfaceClass() == UsbConstants.USB_CLASS_VIDEO;
         }
         if ((operation == HidAction.HEAD_SLAM || operation == HidAction.OPENXR || operation == HidAction.OPENXR_KIT ||
-                hasVideo && Build.VERSION.SDK_INT >= 28) &&
+                operation == HidAction.HAND || hasVideo && Build.VERSION.SDK_INT >= 28) &&
                 checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[] {Manifest.permission.CAMERA}, USB_CAMERA_PERMISSION);
             return;
@@ -244,6 +260,16 @@ public final class Cv10KitActivity extends Activity {
 
     private void beginHid(UsbDevice device, HidAction operation) {
         if (hidWorker != null) return;
+        if (operation == HidAction.HAND) {
+            try {
+                startForegroundService(new Intent(this, Cv10HandTrackingService.class)
+                        .putExtra(UsbManager.EXTRA_DEVICE, device));
+                hidStatus.setText("");
+            } catch (RuntimeException failure) {
+                hidStatus.setText("Could not start bare-hand tracking: " + failure.getMessage());
+            }
+            return;
+        }
         if (operation == HidAction.OPENXR || operation == HidAction.OPENXR_KIT) {
             try {
                 startForegroundService(new Intent(this, Cv10KitTrackingService.class)
@@ -699,7 +725,7 @@ public final class Cv10KitActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
-        if (trackingStatus != null) main.post(refreshTracking);
+        if (trackingStatus != null || handStatus != null) main.post(refreshTracking);
     }
 
     @Override
